@@ -1,0 +1,9 @@
+# Binários compilados
+/pwm
+/pwm.exe
+/cmd/pwm/pwm
+/cmd/pwm/pwm.exe
+*.exe
+
+# Arquivos de cofre nunca devem ir para o repositório
+*.pwm
