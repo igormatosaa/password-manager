@@ -1,70 +1,611 @@
 // Package ui implementa a interface de terminal (TUI) do pwm.
 //
 // A arquitetura segue o modelo Elm do Bubble Tea: Model guarda o estado,
-// Update devolve o novo estado e um Cmd, e View apenas renderiza.
+// Update devolve o novo estado e um Cmd, e View apenas renderiza. Toda operação
+// de criptografia (Argon2id/AES-GCM) e de SQLite roda dentro de tea.Cmd, para
+// não bloquear o loop de eventos da interface.
 package ui
 
 import (
-	"strings"
+	"errors"
+	"fmt"
+	"os"
+	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+
+	"github.com/igormatosaa/password-manager/internal/storage"
+	"github.com/igormatosaa/password-manager/internal/vault"
 )
 
-// maxPasswordLen limita o tamanho aceito no campo de master password.
-const maxPasswordLen = 256
+// Geometria da moldura: a borda fica a screenMargin células das bordas do
+// terminal; boxPad* é o respiro interno entre a borda e o conteúdo.
+const (
+	screenMargin  = 1
+	boxBorderSize = 1
+	boxPadH       = 3
+	boxPadV       = 1
+)
 
-// Model é o modelo raiz da TUI. Nesta etapa ele contém apenas a tela de
-// desbloqueio; as telas de lista e edição entram nas próximas etapas.
-type Model struct {
-	vaultPath string
-	unlock    textinput.Model
-	// focusCmd inicia o cursor piscante do campo de desbloqueio.
-	focusCmd tea.Cmd
-	quitting bool
+type screen int
+
+const (
+	screenFatal screen = iota
+	screenLogin
+	screenList
+	screenDetail
+	screenForm
+)
+
+type statusKind int
+
+const (
+	statusInfo statusKind = iota
+	statusSuccess
+	statusError
+)
+
+type loginState struct {
+	password textinput.Model
+	confirm  textinput.Model
+	focus    int
+	reveal   bool
+	err      string
 }
 
-// New cria o modelo raiz apontando para o cofre em vaultPath.
-func New(vaultPath string) Model {
-	ti := textinput.New()
-	ti.Placeholder = "master password"
-	ti.EchoMode = textinput.EchoPassword
-	ti.EchoCharacter = '•'
-	ti.CharLimit = maxPasswordLen
+type listState struct {
+	filter       string
+	filterInput  textinput.Model
+	filterActive bool
+	cursor       int
+	offset       int
+	reveal       bool
+}
 
-	return Model{
-		vaultPath: vaultPath,
-		unlock:    ti,
-		focusCmd:  ti.Focus(),
+type detailState struct {
+	entry  vault.Entry
+	reveal bool
+}
+
+const (
+	fieldTitle = iota
+	fieldUsername
+	fieldURL
+	fieldNotes
+	fieldLength
+	fieldVersion
+	fieldUpper
+	fieldLower
+	fieldDigits
+	fieldSymbols
+	formFieldCount
+
+	// formTextCount é a quantidade de campos de texto (os primeiros do
+	// formulário); os demais são opções booleanas navegadas por foco.
+	formTextCount = fieldUpper
+)
+
+var formLabels = [formFieldCount]string{
+	"Título",
+	"Usuário",
+	"URL",
+	"Notas",
+	"Comprimento (1-256)",
+	"Versão (>=1)",
+	"Maiúsculas",
+	"Minúsculas",
+	"Dígitos",
+	"Símbolos",
+}
+
+type formState struct {
+	returnTo  screen
+	id        string
+	createdAt time.Time
+	inputs    [formTextCount]textinput.Model
+	toggles   [4]bool
+	focus     int
+	err       string
+}
+
+// Model é o modelo raiz da TUI.
+type Model struct {
+	path     string
+	pathErr  error
+	creating bool
+	screen   screen
+
+	store   *storage.Store
+	entries []vault.Entry
+	holder  *storeHandle
+
+	width  int
+	height int
+
+	login  loginState
+	list   listState
+	detail detailState
+	form   formState
+
+	busy      bool
+	busyLabel string
+
+	status     string
+	statusKind statusKind
+
+	deleting     bool
+	deleteTarget vault.Entry
+
+	clipSeq        uint64
+	clipExpected   []byte
+	clipClearDelay time.Duration
+
+	quitting bool
+	focusCmd tea.Cmd
+}
+
+// New cria o modelo raiz apontando para o cofre em vaultPath. Se vaultPath
+// estiver vazio, usa o caminho padrão (<os.UserConfigDir()>/pwm/vault.db).
+//
+// A existência do arquivo é verificada antes de abrir o banco: se ainda não
+// existe, o login entra em modo de criação (master password + confirmação); se
+// já existe, pede a master password para desbloquear.
+func New(vaultPath string) Model {
+	m := Model{
+		path:           vaultPath,
+		width:          80,
+		height:         24,
+		clipClearDelay: defaultClipboardClearAfter,
+		holder:         &storeHandle{},
+	}
+
+	if m.path == "" {
+		p, err := storage.DefaultPath()
+		if err != nil {
+			m.pathErr = fmt.Errorf("descobrir caminho padrão do cofre: %w", err)
+		} else {
+			m.path = p
+		}
+	}
+
+	if m.pathErr == nil {
+		info, err := os.Stat(m.path)
+		switch {
+		case err == nil:
+			if info.IsDir() {
+				m.pathErr = fmt.Errorf("o caminho do cofre é um diretório: %s", m.path)
+			} else {
+				m.creating = false
+			}
+		case errors.Is(err, os.ErrNotExist):
+			m.creating = true
+		default:
+			m.pathErr = fmt.Errorf("verificar arquivo do cofre: %w", err)
+		}
+	}
+
+	m.login.password = newInput("master password", maxPasswordLen, true)
+	m.login.confirm = newInput("repita a master password", maxPasswordLen, true)
+	m.list.filterInput = newInput("filtrar por título...", vault.MaxTitleLen, false)
+
+	limits := [formTextCount]int{
+		vault.MaxTitleLen,
+		vault.MaxUsernameLen,
+		vault.MaxURLLen,
+		vault.MaxNotesLen,
+		3,  // comprimento máximo 256
+		10, // versão máxima 2147483647
+	}
+	placeholders := [formTextCount]string{
+		"ex: Banco",
+		"usuário ou e-mail",
+		"https://...",
+		"notas",
+		"16",
+		"1",
+	}
+	for i := 0; i < formTextCount; i++ {
+		m.form.inputs[i] = newInput(placeholders[i], limits[i], false)
+	}
+
+	m.resizeInputs()
+
+	if m.pathErr != nil {
+		m.screen = screenFatal
+	} else {
+		m.screen = screenLogin
+		m.focusCmd = m.login.password.Focus()
+	}
+	return m
+}
+
+// boxPadding devolve o padding interno efetivo da moldura. Em terminais muito
+// estreitos o respiro horizontal/vertical é reduzido para a borda continuar
+// cabendo na janela.
+func boxPadding(w, h int) (padH, padV int) {
+	padH, padV = boxPadH, boxPadV
+	for padH > 0 && w < 2*(screenMargin+boxBorderSize+padH)+1 {
+		padH--
+	}
+	for padV > 0 && h < 2*(screenMargin+boxBorderSize+padV)+1 {
+		padV--
+	}
+	return padH, padV
+}
+
+// boxLayout devolve as dimensões externas da caixa (incluindo borda) e da
+// área útil interna (onde o conteúdo é centralizado) para o tamanho atual do
+// terminal. A borda acompanha a janela, ficando a uma célula das bordas.
+func (m Model) boxLayout() (outerW, outerH, innerW, innerH int) {
+	w, h := m.width, m.height
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+
+	padH, padV := boxPadding(w, h)
+
+	marginX, marginY := screenMargin, screenMargin
+	if w < 2*marginX+2*boxBorderSize+2*padH+1 {
+		marginX = 0
+	}
+	if h < 2*marginY+2*boxBorderSize+2*padV+1 {
+		marginY = 0
+	}
+
+	outerW = w - 2*marginX
+	outerH = h - 2*marginY
+	innerW = outerW - 2*boxBorderSize - 2*padH
+	innerH = outerH - 2*boxBorderSize - 2*padV
+	if innerW < 1 {
+		innerW = 1
+	}
+	if innerH < 1 {
+		innerH = 1
+	}
+	return outerW, outerH, innerW, innerH
+}
+
+// InputWidth é a largura útil dos campos de texto dentro da caixa. Reserva o
+// prefixo visual dos inputs ("  " + prompt) para que a linha caiba no conteúdo.
+func (m Model) inputWidth() int {
+	_, _, innerW, _ := m.boxLayout()
+	w := innerW - 5
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+// filterInputWidth reserva também o rótulo "Filtro: " exibido na mesma linha.
+func (m Model) filterInputWidth() int {
+	_, _, innerW, _ := m.boxLayout()
+	w := innerW - 11
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+func (m *Model) resizeInputs() {
+	w := m.inputWidth()
+	m.login.password.SetWidth(w)
+	m.login.confirm.SetWidth(w)
+	m.list.filterInput.SetWidth(m.filterInputWidth())
+	for i := range m.form.inputs {
+		m.form.inputs[i].SetWidth(w)
+	}
+}
+
+func (m *Model) setStatus(text string, kind statusKind) {
+	m.status = text
+	m.statusKind = kind
+}
+
+func (m *Model) clearStatus() {
+	m.status = ""
+	m.statusKind = statusInfo
+}
+
+func (m Model) statusView() string {
+	switch {
+	case m.busy:
+		if m.busyLabel != "" {
+			return statusStyle.Render(m.busyLabel)
+		}
+		return statusStyle.Render("processando...")
+	case m.status == "":
+		return ""
+	case m.statusKind == statusSuccess:
+		return successStyle.Render(m.status)
+	case m.statusKind == statusError:
+		return errorStyle.Render(m.status)
+	default:
+		return statusStyle.Render(m.status)
 	}
 }
 
 // Init implementa tea.Model.
 func (m Model) Init() tea.Cmd {
+	if m.screen == screenFatal {
+		return nil
+	}
 	return m.focusCmd
 }
 
 // Update implementa tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		m.resizeInputs()
+		return m, nil
+
+	case clipboardCopiedMsg:
+		return m.handleClipboardCopied(msg)
+	case clipboardClearTickMsg:
+		return m.handleClipboardTick(msg)
+	case clipboardClearedMsg:
+		return m.handleClipboardCleared(msg)
+
+	case authDoneMsg:
+		return m.handleAuthDone(msg)
+	case entriesReloadedMsg:
+		return m.handleEntriesReloaded(msg)
+	case entrySavedMsg:
+		return m.handleEntrySaved(msg)
+	case entryRotatedMsg:
+		return m.handleEntryRotated(msg)
+	case entryDeletedMsg:
+		return m.handleEntryDeleted(msg)
+
 	case tea.KeyPressMsg:
-		switch msg.String() {
-		case "ctrl+c", "esc":
-			m.quitting = true
-			m.unlock.SetValue("")
-			return m, tea.Quit
-		case "enter":
-			// TODO(Etapa 4): derivar a chave, abrir o cofre e trocar de tela.
-			// O valor é limpo imediatamente para não ficar retido no modelo.
-			m.unlock.SetValue("")
-			m.unlock.Blur()
-			return m, nil
-		}
+		return m.handleKey(msg)
 	}
 
+	return m.routeInputMsg(msg)
+}
+
+func (m Model) routeInputMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.busy || m.quitting {
+		return m, nil
+	}
 	var cmd tea.Cmd
-	m.unlock, cmd = m.unlock.Update(msg)
+	switch m.screen {
+	case screenLogin:
+		if m.creating && m.login.focus == 1 {
+			m.login.confirm, cmd = m.login.confirm.Update(msg)
+		} else {
+			m.login.password, cmd = m.login.password.Update(msg)
+		}
+	case screenList:
+		if m.list.filterActive {
+			m.list.filterInput, cmd = m.list.filterInput.Update(msg)
+			if v := m.list.filterInput.Value(); v != m.list.filter {
+				m.list.filter = v
+				m.list.cursor = 0
+				m.list.offset = 0
+			}
+		}
+	case screenForm:
+		if m.form.focus < formTextCount {
+			m.form.inputs[m.form.focus], cmd = m.form.inputs[m.form.focus].Update(msg)
+		}
+	}
 	return m, cmd
+}
+
+func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.quitting {
+		return m, nil
+	}
+	key := msg.String()
+	if key == "ctrl+c" {
+		return m.quit()
+	}
+	if m.busy {
+		return m, nil
+	}
+	if m.deleting {
+		return m.updateDeleteConfirm(msg)
+	}
+
+	switch m.screen {
+	case screenFatal:
+		if key == "q" || key == "esc" {
+			return m.quit()
+		}
+	case screenLogin:
+		return m.updateLogin(msg)
+	case screenList:
+		return m.updateList(msg)
+	case screenDetail:
+		return m.updateDetail(msg)
+	case screenForm:
+		return m.updateForm(msg)
+	}
+	return m, nil
+}
+
+func (m Model) handleAuthDone(msg authDoneMsg) (tea.Model, tea.Cmd) {
+	m.busy = false
+	m.busyLabel = ""
+
+	if m.quitting {
+		if msg.store != nil {
+			_ = msg.store.Close()
+		}
+		return m, nil
+	}
+
+	if msg.err != nil {
+		m.login.err = friendlyError(msg.err)
+		m.login.password.SetValue("")
+		m.login.confirm.SetValue("")
+		m.login.password.Blur()
+		m.login.confirm.Blur()
+		cmd := m.setLoginFocus(0)
+		return m, cmd
+	}
+
+	if m.login.password.Focused() {
+		m.login.password.Blur()
+	}
+	m.login.confirm.Blur()
+	m.login.password.SetValue("")
+	m.login.confirm.SetValue("")
+	m.login.err = ""
+	m.login.reveal = false
+	applyEcho(&m.login.password, false)
+	applyEcho(&m.login.confirm, false)
+
+	m.store = msg.store
+	m.holder.set(msg.store)
+	m.entries = msg.entries
+	m.screen = screenList
+	m.resetList()
+	m.clearStatus()
+	m.detail = detailState{}
+	m.deleting = false
+	m.deleteTarget = vault.Entry{}
+
+	if msg.creating {
+		m.setStatus("cofre criado e desbloqueado — "+entryCountLabel(len(m.entries)), statusSuccess)
+	} else {
+		m.setStatus("cofre desbloqueado — "+entryCountLabel(len(m.entries)), statusSuccess)
+	}
+	return m, nil
+}
+
+func (m Model) handleEntriesReloaded(msg entriesReloadedMsg) (tea.Model, tea.Cmd) {
+	m.busy = false
+	m.busyLabel = ""
+	if msg.err != nil {
+		m.setStatus(friendlyError(msg.err), statusError)
+		return m, nil
+	}
+	m.entries = msg.entries
+	m.clampList()
+	m.setStatus("lista atualizada — "+entryCountLabel(len(m.entries)), statusSuccess)
+	return m, nil
+}
+
+func (m Model) handleEntrySaved(msg entrySavedMsg) (tea.Model, tea.Cmd) {
+	m.busy = false
+	m.busyLabel = ""
+	if m.quitting {
+		return m, nil
+	}
+	if msg.err != nil {
+		if m.screen == screenForm {
+			m.form.err = friendlyError(msg.err)
+		} else {
+			m.setStatus(friendlyError(msg.err), statusError)
+		}
+		return m, nil
+	}
+
+	m.entries = upsertEntry(m.entries, msg.entry)
+	from := m.form.returnTo
+	fromDetail := m.screen == screenForm && from == screenDetail && m.detail.entry.ID == msg.entry.ID
+	m.clearForm()
+	m.setStatus("entrada salva", statusSuccess)
+	if fromDetail {
+		m.detail.entry = msg.entry
+		m.screen = screenDetail
+		return m, nil
+	}
+	m.screen = screenList
+	m.selectEntry(msg.entry.ID)
+	return m, nil
+}
+
+func (m Model) handleEntryRotated(msg entryRotatedMsg) (tea.Model, tea.Cmd) {
+	m.busy = false
+	m.busyLabel = ""
+	if m.quitting {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.setStatus(friendlyError(msg.err), statusError)
+		return m, nil
+	}
+
+	m.entries = upsertEntry(m.entries, msg.entry)
+	if m.screen == screenDetail && m.detail.entry.ID == msg.entry.ID {
+		m.detail.entry = msg.entry
+	}
+	m.setStatus(fmt.Sprintf("senha rotacionada — versão %d", msg.entry.Version), statusSuccess)
+	return m, nil
+}
+
+func (m Model) handleEntryDeleted(msg entryDeletedMsg) (tea.Model, tea.Cmd) {
+	m.busy = false
+	m.busyLabel = ""
+	m.deleting = false
+	m.deleteTarget = vault.Entry{}
+	if m.quitting {
+		return m, nil
+	}
+
+	if msg.err != nil {
+		m.setStatus(friendlyError(msg.err), statusError)
+		return m, nil
+	}
+
+	m.entries = removeEntryByID(m.entries, msg.id)
+	if m.screen == screenDetail && m.detail.entry.ID == msg.id {
+		m.screen = screenList
+		m.detail = detailState{}
+	}
+	m.clampList()
+	m.setStatus("entrada excluída", statusSuccess)
+	return m, nil
+}
+
+func (m Model) updateDeleteConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q":
+		return m.quit()
+	case "y", "Y":
+		m.busy = true
+		m.busyLabel = "excluindo entrada..."
+		return m, deleteEntryCmd(m.store, m.deleteTarget.ID)
+	case "n", "N", "esc":
+		m.deleting = false
+		m.deleteTarget = vault.Entry{}
+		m.setStatus("exclusão cancelada", statusInfo)
+	}
+	return m, nil
+}
+
+func (m Model) quit() (tea.Model, tea.Cmd) {
+	m.quitting = true
+	m.busy = false
+
+	// Limpa valores sensíveis ainda digitados nos campos.
+	m.login.password.SetValue("")
+	m.login.confirm.SetValue("")
+	m.login.password.Blur()
+	m.login.confirm.Blur()
+	m.list.filterInput.SetValue("")
+	m.list.filterInput.Blur()
+	m.clearFormInputs()
+
+	m.list.filterInput.SetValue("")
+	m.list.filterInput.Blur()
+	m.clearFormInputs()
+
+	pendingClipboard := m.clipExpected
+	m.clipExpected = nil
+	m.clipSeq++
+
+	m.store = nil
+	return m, quitCmd(m.holder, pendingClipboard)
 }
 
 // View implementa tea.Model.
@@ -73,14 +614,78 @@ func (m Model) View() tea.View {
 		return tea.NewView("")
 	}
 
-	var b strings.Builder
-	b.WriteString(titleStyle.Render("pwm — cofre local") + "\n\n")
-	b.WriteString(labelStyle.Render("Cofre: ") + m.vaultPath + "\n\n")
-	b.WriteString(labelStyle.Render("Master password") + "\n")
-	b.WriteString(m.unlock.View() + "\n\n")
-	b.WriteString(helpStyle.Render("enter abrir • esc / ctrl+c sair"))
+	var content string
+	switch m.screen {
+	case screenFatal:
+		content = m.viewFatal()
+	case screenLogin:
+		content = m.viewLogin()
+	case screenList:
+		content = m.viewList()
+	case screenDetail:
+		content = m.viewDetail()
+	case screenForm:
+		content = m.viewForm()
+	}
 
-	v := tea.NewView(boxStyle.Render(b.String()))
+	v := tea.NewView(m.renderFrame(content))
 	v.AltScreen = true
 	return v
+}
+
+// renderFrame centraliza o conteúdo na área útil da caixa e posiciona a caixa
+// no centro do terminal. As dimensões vêm de m.width/m.height (atualizadas por
+// tea.WindowSizeMsg), então a moldura acompanha redimensionamentos.
+func (m Model) renderFrame(content string) string {
+	_, _, innerW, innerH := m.boxLayout()
+
+	w, h := m.width, m.height
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	padH, padV := boxPadding(w, h)
+
+	// Wrap + alinhamento horizontal/vertical na área útil. MaxWidth/MaxHeight
+	// garantem que, mesmo com conteúdo maior que a janela, a borda continue
+	// visível e dentro do terminal.
+	inner := lipgloss.NewStyle().
+		Width(innerW).
+		Height(innerH).
+		MaxWidth(innerW).
+		MaxHeight(innerH).
+		Align(lipgloss.Center, lipgloss.Center).
+		Render(content)
+
+	box := boxStyle.Padding(padV, padH).Render(inner)
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, box)
+}
+
+func (m Model) viewFatal() string {
+	var b []string
+	b = append(b, titleStyle.Render("pwm — cofre local"))
+	b = append(b, "")
+	b = append(b, errorStyle.Render("não foi possível preparar o cofre"))
+	if m.pathErr != nil {
+		b = append(b, m.pathErr.Error())
+	}
+	if m.path != "" {
+		b = append(b, labelStyle.Render("Caminho: ")+m.path)
+	}
+	b = append(b, "")
+	b = append(b, helpStyle.Render("ctrl+c / q sair"))
+	return joinLines(b)
+}
+
+func joinLines(lines []string) string {
+	out := ""
+	for i, l := range lines {
+		if i > 0 {
+			out += "\n"
+		}
+		out += l
+	}
+	return out
 }
