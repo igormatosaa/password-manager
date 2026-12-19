@@ -46,7 +46,7 @@ func zeroBytes(b []byte) {
 	}
 }
 
-// startCopy inicia a cópia segura da senha derivada: guarda uma cópia local
+// startCopy inicia a cópia segura da senha da entrada: guarda uma cópia local
 // apenas para comparar no momento da limpeza, dispara a escrita assíncrona no
 // clipboard e zera o slice secret recebido (o chamador transfere a posse).
 // Cópias anteriores são oxidadas e sua limpeza pendente torna-se obsoleta

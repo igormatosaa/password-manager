@@ -7,12 +7,12 @@ import (
 	"strings"
 )
 
-// Conjuntos de caracteres usados pelo gerador de senhas.
+// Conjuntos de caracteres usados pelo gerador e pelo validador de senhas.
 const (
-	lowerChars  = "abcdefghijklmnopqrstuvwxyz"
-	upperChars  = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	digitChars  = "0123456789"
-	symbolChars = "!@#$%^&*()-_=+[]{};:,.?/"
+	LowerChars  = "abcdefghijklmnopqrstuvwxyz"
+	UpperChars  = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	DigitChars  = "0123456789"
+	SymbolChars = "!@#$%^&*()-_=+[]{};:,.?/"
 )
 
 // PasswordPolicy descreve as regras de geração de senha.
@@ -41,16 +41,16 @@ func DefaultPolicy() PasswordPolicy {
 func (p PasswordPolicy) classes() []string {
 	var sets []string
 	if p.Lower {
-		sets = append(sets, lowerChars)
+		sets = append(sets, LowerChars)
 	}
 	if p.Upper {
-		sets = append(sets, upperChars)
+		sets = append(sets, UpperChars)
 	}
 	if p.Digits {
-		sets = append(sets, digitChars)
+		sets = append(sets, DigitChars)
 	}
 	if p.Symbols {
-		sets = append(sets, symbolChars)
+		sets = append(sets, SymbolChars)
 	}
 	return sets
 }

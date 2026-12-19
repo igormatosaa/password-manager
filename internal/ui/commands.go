@@ -159,6 +159,11 @@ func friendlyError(err error) string {
 	case errors.Is(err, vault.ErrInvalidGeneration), errors.Is(err, crypto.ErrInvalidPolicy):
 		// Mensagens contêm apenas limites numéricos, nunca segredos.
 		return err.Error()
+	case errors.Is(err, vault.ErrPasswordRequired):
+		return "a senha da entrada é obrigatória"
+	case errors.Is(err, vault.ErrInvalidPassword), errors.Is(err, vault.ErrMaxPasswordVersion):
+		// Mensagens contêm apenas comprimento/limites, nunca o valor da senha.
+		return err.Error()
 	case errors.Is(err, vault.ErrEntryNotFound):
 		return "entrada não encontrada"
 	case errors.Is(err, crypto.ErrInvalidKDFParams):

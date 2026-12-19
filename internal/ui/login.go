@@ -1,7 +1,10 @@
 package ui
 
 import (
+	"strings"
+
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 // setLoginFocus alterna o foco entre master password e confirmação.
@@ -100,28 +103,31 @@ func (m Model) viewLogin() string {
 		"",
 	}
 
+	// Rótulos e campos formam um bloco de largura fixa, centralizado pela
+	// moldura, com o rótulo alinhado ao texto do campo.
+	width := m.fieldBlockWidth()
+	addField := func(body *[]string, label string, active bool, view string) {
+		*body = append(*body, padLine(loginFieldLabel(label, active), width, lipgloss.Left))
+		*body = append(*body, padLine(view+"  ", width, lipgloss.Left))
+	}
+
+	var body []string
 	if m.creating {
 		lines = append(lines,
 			labelStyle.Render("Primeiro uso: crie uma master password para proteger o cofre."),
 			"",
 		)
-		lines = append(lines,
-			loginFieldLabel("Master password", m.login.focus == 0),
-			m.login.password.View(),
-			"",
-			loginFieldLabel("Confirmar master password", m.login.focus == 1),
-			m.login.confirm.View(),
-			"",
-		)
+		addField(&body, "Master password", m.login.focus == 0, m.login.password.View())
+		body = append(body, padLine("", width, lipgloss.Left))
+		addField(&body, "Confirmar master password", m.login.focus == 1, m.login.confirm.View())
 	} else {
 		lines = append(lines,
 			labelStyle.Render("Digite a master password para desbloquear o cofre."),
 			"",
-			loginFieldLabel("Master password", true),
-			m.login.password.View(),
-			"",
 		)
+		addField(&body, "Master password", true, m.login.password.View())
 	}
+	lines = append(lines, strings.Join(body, "\n"), "")
 
 	if m.login.err != "" {
 		lines = append(lines, errorStyle.Render(m.login.err), "")

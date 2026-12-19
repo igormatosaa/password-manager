@@ -24,6 +24,7 @@ type Entry struct {
 	ID         string    `json:"id"`
 	Title      string    `json:"title"`
 	Username   string    `json:"username,omitempty"`
+	Password   string    `json:"password,omitempty"`
 	URL        string    `json:"url,omitempty"`
 	Notes      string    `json:"notes,omitempty"`
 	Version    int       `json:"version"`

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/igormatosaa/password-manager/internal/crypto"
 )
 
 // Limites de tamanho dos campos, em caracteres (runas). Protegem contra
@@ -19,7 +21,7 @@ const (
 	MaxNotesLen    = 10000
 )
 
-// Padrões e limites dos parâmetros usados para derivar a senha da entrada.
+// Padrões e limites dos parâmetros usados para gerar a senha da entrada.
 const (
 	DefaultPasswordVersion = 1
 	DefaultPasswordLength  = 16
@@ -34,12 +36,20 @@ var (
 	ErrTitleRequired = errors.New("o título da entrada é obrigatório")
 	// ErrFieldTooLong indica um campo acima do limite permitido.
 	ErrFieldTooLong = errors.New("campo excede o tamanho máximo")
-	// ErrInvalidGeneration indica parâmetros inválidos para derivar a senha.
+	// ErrInvalidGeneration indica parâmetros inválidos para gerar a senha.
 	ErrInvalidGeneration = errors.New("parâmetros de geração de senha inválidos")
+	// ErrPasswordRequired indica uma entrada sem senha gerada.
+	ErrPasswordRequired = errors.New("a senha da entrada é obrigatória")
+	// ErrInvalidPassword indica uma senha que não corresponde ao comprimento
+	// ou às classes de caracteres habilitadas.
+	ErrInvalidPassword = errors.New("a senha da entrada não corresponde aos parâmetros de geração")
+	// ErrMaxPasswordVersion indica que a rotação atingiu o limite de versões.
+	ErrMaxPasswordVersion = errors.New("versão máxima de rotação atingida")
 )
 
 // Generation agrupa os parâmetros de geração/rotação da senha de uma entrada.
-// A senha em si nunca é armazenada: é derivada da chave mestra em memória.
+// A senha é aleatória (crypto/rand), gerada uma vez por entrada/rotação e
+// persistida cifrada no cofre; estes parâmetros descrevem seu formato.
 type Generation struct {
 	Version int
 	Length  int
@@ -60,6 +70,11 @@ func DefaultGeneration() Generation {
 		Digits:  true,
 		Symbols: true,
 	}
+}
+
+// Validate verifica se os parâmetros de geração são coerentes.
+func (g Generation) Validate() error {
+	return validateGeneration(g)
 }
 
 func (e Entry) generation() Generation {
@@ -102,9 +117,22 @@ func validateGeneration(g Generation) error {
 	return nil
 }
 
-// Validate aplica as regras de uma entrada: título obrigatório (não pode ser
-// só espaços), limites de tamanho dos campos e parâmetros de geração válidos.
-func (e Entry) Validate() error {
+// GeneratePassword gera uma senha aleatória (crypto/rand) para os parâmetros
+// de g, garantindo ao menos um caractere de cada classe habilitada.
+func GeneratePassword(g Generation) (string, error) {
+	if err := validateGeneration(g); err != nil {
+		return "", err
+	}
+	return crypto.GeneratePassword(crypto.PasswordPolicy{
+		Length:  g.Length,
+		Lower:   g.Lower,
+		Upper:   g.Upper,
+		Digits:  g.Digits,
+		Symbols: g.Symbols,
+	})
+}
+
+func (e Entry) validateFields() error {
 	if strings.TrimSpace(e.Title) == "" {
 		return ErrTitleRequired
 	}
@@ -124,20 +152,60 @@ func (e Entry) Validate() error {
 			return fmt.Errorf("%w: %s tem %d caracteres (máximo %d)", ErrFieldTooLong, c.name, n, c.max)
 		}
 	}
-	return validateGeneration(e.generation())
+	return nil
 }
 
-// NewEntry monta uma entrada com ID aleatório, título normalizado e
-// timestamps preenchidos, já validada. A senha não é recebida nem armazenada:
-// apenas os parâmetros de geração em g.
+func (e Entry) validatePassword() error {
+	if e.Password == "" {
+		return ErrPasswordRequired
+	}
+	if n := utf8.RuneCountInString(e.Password); n != e.Length {
+		return fmt.Errorf("%w: comprimento %d, esperado %d", ErrInvalidPassword, n, e.Length)
+	}
+	for _, r := range e.Password {
+		allowed := (e.UseLower && strings.ContainsRune(crypto.LowerChars, r)) ||
+			(e.UseUpper && strings.ContainsRune(crypto.UpperChars, r)) ||
+			(e.UseDigits && strings.ContainsRune(crypto.DigitChars, r)) ||
+			(e.UseSymbols && strings.ContainsRune(crypto.SymbolChars, r))
+		if !allowed {
+			return fmt.Errorf("%w: caractere fora das classes habilitadas", ErrInvalidPassword)
+		}
+	}
+	return nil
+}
+
+// Validate aplica as regras de uma entrada: título obrigatório (não pode ser
+// só espaços), limites de tamanho dos campos, parâmetros de geração válidos e
+// senha gerada coerente com comprimento/classes.
+func (e Entry) Validate() error {
+	if err := e.validateFields(); err != nil {
+		return err
+	}
+	if err := validateGeneration(e.generation()); err != nil {
+		return err
+	}
+	return e.validatePassword()
+}
+
+// NewEntry monta uma entrada com ID aleatório, título normalizado, senha
+// aleatória gerada via crypto/rand e timestamps preenchidos, já validada.
 //
 // O ID é apenas um identificador opaco: usa crypto/rand para não colidir entre
 // entradas e não carrega nenhum significado.
 func NewEntry(title, username string, g Generation) (Entry, error) {
+	if err := validateGeneration(g); err != nil {
+		return Entry{}, err
+	}
+	password, err := GeneratePassword(g)
+	if err != nil {
+		return Entry{}, err
+	}
+
 	now := time.Now().UTC()
 	e := Entry{
 		Title:      strings.TrimSpace(title),
 		Username:   username,
+		Password:   password,
 		Version:    g.Version,
 		Length:     g.Length,
 		UseUpper:   g.Upper,
@@ -157,6 +225,34 @@ func NewEntry(title, username string, g Generation) (Entry, error) {
 	}
 	e.ID = id
 	return e, nil
+}
+
+// RotatePassword devolve uma cópia da entrada com a versão incrementada e uma
+// nova senha aleatória (crypto/rand) gerada com os parâmetros atuais de e.
+// Recusa a rotação quando a versão já está no máximo.
+func RotatePassword(e Entry) (Entry, error) {
+	if err := e.validateFields(); err != nil {
+		return Entry{}, err
+	}
+	if err := validateGeneration(e.generation()); err != nil {
+		return Entry{}, err
+	}
+	if e.Version >= MaxPasswordVersion {
+		return Entry{}, ErrMaxPasswordVersion
+	}
+
+	next := e
+	next.Version++
+	password, err := GeneratePassword(next.generation())
+	if err != nil {
+		return Entry{}, err
+	}
+	next.Password = password
+	next.UpdatedAt = time.Now().UTC()
+	if err := next.Validate(); err != nil {
+		return Entry{}, err
+	}
+	return next, nil
 }
 
 func newID() (string, error) {

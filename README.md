@@ -5,11 +5,12 @@ Gerenciador de senhas local para terminal escrito em Go. Usa Bubble Tea v2
 AES-256-GCM com chave derivada por Argon2id. O arquivo `.db` nunca guarda
 senhas em texto plano.
 
-As senhas das entradas **não são digitadas nem armazenadas**: cada senha é
-derivada deterministicamente, sob demanda, da chave mestra + parâmetros da
-entrada (título, usuário, versão, comprimento e classes de caracteres) usando
-HKDF-SHA256. A mesma master password e os mesmos parâmetros reproduzem a mesma
-senha; alterar qualquer parâmetro (ou rotacionar a versão) gera outra senha.
+As senhas das entradas são **aleatórias** (`crypto/rand`), geradas na criação de
+cada entrada (duas entradas com o mesmo título/usuário recebem senhas
+diferentes) e gravadas apenas dentro do payload cifrado do cofre. A senha só
+muda ao **rotacionar** na edição da entrada (`ctrl+r`), que pede confirmação,
+incrementa a versão e gera uma nova senha aleatória; editar título, usuário,
+URL ou notas preserva a senha atual.
 
 A interface é centralizada e responsiva: o conteúdo fica centralizado dentro
 de uma moldura com borda que acompanha o tamanho atual do terminal (a cerca de
@@ -80,9 +81,8 @@ confirmação). Se já existe, pede a master password para desbloquear.
 | `a` | adicionar nova entrada |
 | `e` | editar entrada selecionada |
 | `d` / `delete` | excluir (pede confirmação: `y` confirma, `n`/`esc` cancela) |
-| `c` | copiar senha derivada para o clipboard (limpo automaticamente após 20s se inalterado) |
-| `p` / `espaço` | mostrar/ocultar senhas derivadas |
-| `R` | rotacionar senha (incrementa a versão e recalcula) |
+| `c` | copiar senha para o clipboard (limpo automaticamente após 20s se inalterado) |
+| `p` / `espaço` | mostrar/ocultar senhas |
 | `r` | recarregar lista do SQLite |
 | `q` / `ctrl+c` | sair (limpa a chave, fecha o banco e limpa clipboard pendente) |
 
@@ -91,9 +91,8 @@ confirmação). Se já existe, pede a master password para desbloquear.
 | Tecla | Ação |
 | --- | --- |
 | `j` / `k` / setas | ir para a próxima / anterior entrada |
-| `p` / `espaço` | mostrar/ocultar senha derivada |
-| `c` | copiar senha derivada para o clipboard |
-| `R` | rotacionar senha (incrementa a versão e recalcula) |
+| `p` / `espaço` | mostrar/ocultar senha |
+| `c` | copiar senha para o clipboard |
 | `e` | editar |
 | `d` | excluir (com confirmação) |
 | `esc` / `backspace` / `enter` | voltar à lista |
@@ -101,17 +100,22 @@ confirmação). Se já existe, pede a master password para desbloquear.
 
 ### Formulário (nova entrada / edição)
 
-Campos: Título, Usuário, URL, Notas, Comprimento (1–256), Versão (>=1) e as
-classes de caracteres Maiúsculas, Minúsculas, Dígitos e Símbolos. Não existe
-campo de senha: a senha é derivada desses parâmetros junto com a chave mestra.
-O formulário inicia com versão 1, comprimento 16 e todas as classes habilitadas.
+Campos: Título, Usuário, URL, Notas, Comprimento (1–256) e as classes de
+caracteres Maiúsculas, Minúsculas, Dígitos e Símbolos. A senha é gerada
+aleatoriamente (`crypto/rand`) ao criar a entrada e só é exibida/copiada nos
+detalhes ou na lista. O formulário inicia com comprimento 16 e todas as classes
+habilitadas.
 
 | Tecla | Ação |
 | --- | --- |
-| `tab` / `shift+tab` | próximo / campo anterior |
+| `tab` / `shift+tab` / `↑` / `↓` | próximo / campo anterior (nas opções booleanas, `←` / `→` também alternam entre as opções) |
 | `espaço` / `enter` em opção | marcar/desmarcar classe de caracteres |
 | `enter` em campo de texto / `ctrl+s` | salvar |
+| `ctrl+r` (somente edição) | rotacionar a senha: pede confirmação (`y` confirma, `n`/`esc` cancela) e incrementa a versão |
 | `esc` | cancelar (limpa os campos) |
+
+Na edição, alterar comprimento ou classes exige rotacionar a senha (`ctrl+r`):
+editar os demais campos preserva a senha atual.
 
 ### Confirmação de exclusão
 
@@ -125,22 +129,22 @@ O formulário inicia com versão 1, comprimento 16 e todas as classes habilitada
 
 - Argon2id (`golang.org/x/crypto/argon2`) deriva a chave mestra com salt
   aleatório único por cofre.
-- Cada senha é derivada sob demanda com HKDF-SHA256 a partir da chave mestra,
-  com separação de domínio e os parâmetros da entrada (título, usuário,
-  versão, comprimento e classes). A senha final nunca é gravada em disco;
-  apenas os parâmetros ficam no payload cifrado.
+- Cada senha é gerada com `crypto/rand` na criação da entrada (sem viés de
+  módulo e garantindo ao menos um caractere de cada classe habilitada) e é
+  gravada somente dentro do payload cifrado. Duas entradas com os mesmos dados
+  recebem senhas diferentes.
 - AES-256-GCM com nonce aleatório por gravação; o payload de cada entrada
-  (formato 2, sem campo de senha) é autenticado junto com `id` e `title` (AAD).
-- Payloads legados (que guardavam uma senha) são migrados ao desbloquear: a
-  senha antiga é descartada, os parâmetros padrão são adotados e o payload é
-  regravado cifrado. `secure_delete` está habilitado no SQLite para reduzir
-  resíduos de dados removidos.
-- Ao rotacionar (`R`), a versão é incrementada e a senha derivada muda; a
-  versão máxima é `2147483647`. Alterar título, usuário ou parâmetros também
-  muda a senha derivada.
+  (formato 3, incluindo a senha) é autenticado junto com `id` e `title` (AAD).
+- Payloads legados (formatos 0 e 2, sem senha persistida) são migrados ao
+  desbloquear: recebem uma nova senha aleatória coerente com os parâmetros e
+  são regravados cifrados no formato atual. `secure_delete` está habilitado no
+  SQLite para reduzir resíduos de dados removidos.
+- Ao rotacionar (`ctrl+r` na edição, com confirmação `y`), a versão é
+  incrementada e uma nova senha aleatória substitui a anterior; a versão máxima
+  é `2147483647`. Editar os demais campos não altera a senha.
 - Senhas e chave mestra nunca são impressas em logs/mensagens de erro e são
-  zeradas da memória ao bloquear/encerrar. A senha derivada é mascarada por
-  padrão (`••••••••`) e só é calculada para exibição quando revelada.
+  zeradas da memória ao bloquear/encerrar. A senha é mascarada por padrão
+  (`••••••••`) e só aparece/copiada quando revelada.
 - Ao sair (normalmente, por erro ou sinal), a chave é zerada e a conexão SQLite
   é fechada.
 - Em sistemas Unix, o banco e arquivos auxiliares são criados com permissão

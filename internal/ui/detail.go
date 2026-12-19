@@ -22,9 +22,6 @@ func (m Model) updateDetail(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "c":
 		return m.copyEntryPassword(m.detail.entry)
 
-	case "R":
-		return m.startRotation(m.detail.entry)
-
 	case "e":
 		e := m.detail.entry
 		return m.openForm(&e, screenDetail)
@@ -104,7 +101,7 @@ func (m Model) viewDetail() string {
 		b.WriteString(helpStyle.Render("senha oculta — p mostrar") + "\n")
 	}
 	b.WriteString(helpStyle.Render(
-		"j/k navegar • c copiar • R rotacionar • e editar • d excluir",
+		"j/k navegar • c copiar • e editar • d excluir",
 	) + "\n")
 	b.WriteString(helpStyle.Render(
 		"esc voltar • q sair",

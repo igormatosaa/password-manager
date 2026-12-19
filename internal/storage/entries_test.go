@@ -55,11 +55,10 @@ func TestEntryCRUD(t *testing.T) {
 	assertEntryEqual(t, list[1], e1)
 
 	// Upsert com o mesmo ID atualiza os campos sem duplicar a linha.
-	upd := e1
+	upd := withTestGeneration(t, e1, vault.Generation{
+		Version: 2, Length: 20, Upper: true, Lower: true, Digits: true, Symbols: false,
+	})
 	upd.Title = "Banco Atualizado"
-	upd.Version = 2
-	upd.Length = 20
-	upd.UseSymbols = false
 	upd.UpdatedAt = created.Add(2 * time.Hour)
 	upd.CreatedAt = time.Time{} // zero: o created_at original deve ser preservado
 	if err := s.SaveEntry(upd); err != nil {
@@ -131,6 +130,9 @@ func assertEntryEqual(t *testing.T, got, want vault.Entry) {
 		got.UseDigits != want.UseDigits || got.UseSymbols != want.UseSymbols {
 		t.Fatalf("geração diferente:\n got = %+v\nwant = %+v", got, want)
 	}
+	if got.Password != want.Password {
+		t.Fatal("senha persistida difere da esperada")
+	}
 	if !got.CreatedAt.Equal(want.CreatedAt) {
 		t.Fatalf("CreatedAt = %v, esperado %v", got.CreatedAt, want.CreatedAt)
 	}
@@ -178,24 +180,18 @@ func TestSaveEntryValidation(t *testing.T) {
 	}
 }
 
-func TestStoredPayloadHasNoPasswordField(t *testing.T) {
+func TestStoredPayloadEncryptsPassword(t *testing.T) {
 	s := initTempStore(t)
 	e := mustNewEntry(t, "Banco", "user")
 	if err := s.SaveEntry(e); err != nil {
 		t.Fatalf("SaveEntry: %v", err)
 	}
 
-	derived, err := s.DerivePassword(e)
-	if err != nil {
-		t.Fatalf("DerivePassword: %v", err)
-	}
-	defer crypto.Zero(derived)
-
 	var sealed []byte
 	if err := s.db.QueryRow(`SELECT payload FROM entries WHERE id = ?`, e.ID).Scan(&sealed); err != nil {
 		t.Fatalf("SELECT payload: %v", err)
 	}
-	if bytes.Contains(sealed, derived) || bytes.Contains(sealed, []byte(e.Username)) {
+	if bytes.Contains(sealed, []byte(e.Password)) || bytes.Contains(sealed, []byte(e.Username)) {
 		t.Fatal("payload cifrado contém senha/usuário em claro")
 	}
 
@@ -205,26 +201,24 @@ func TestStoredPayloadHasNoPasswordField(t *testing.T) {
 	}
 	defer crypto.Zero(plain)
 
-	if bytes.Contains(plain, []byte(`"password"`)) || bytes.Contains(plain, derived) {
-		t.Fatalf("payload em texto plano contém senha: %s", plain)
+	var p entryPayload
+	if err := json.Unmarshal(plain, &p); err != nil {
+		t.Fatalf("payload não é JSON válido: %v", err)
 	}
+	if p.Format != entryPayloadFormat {
+		t.Fatalf("format = %d, esperado %d", p.Format, entryPayloadFormat)
+	}
+	if p.Password != e.Password {
+		t.Fatal("payload não preserva a senha da entrada")
+	}
+
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(plain, &fields); err != nil {
 		t.Fatalf("payload não é JSON objeto: %v", err)
 	}
-	if _, hasPassword := fields["password"]; hasPassword {
-		t.Fatal("payload novo não deveria ter campo password")
-	}
-	var format int
-	if err := json.Unmarshal(fields["format"], &format); err != nil {
-		t.Fatalf("format inválido no payload: %v", err)
-	}
-	if format != entryPayloadFormat {
-		t.Fatalf("format = %d, esperado %d", format, entryPayloadFormat)
-	}
-	for _, key := range []string{"version", "length", "use_upper", "use_lower", "use_digits", "use_symbols"} {
+	for _, key := range []string{"password", "version", "length", "use_upper", "use_lower", "use_digits", "use_symbols"} {
 		if _, ok := fields[key]; !ok {
-			t.Errorf("payload sem campo de geração %q", key)
+			t.Errorf("payload sem campo %q", key)
 		}
 	}
 }
@@ -340,9 +334,9 @@ func TestSaveLoadVault(t *testing.T) {
 
 	v := vault.New()
 	e1 := mustNewEntry(t, "Banco", "u1")
-	e1.Version = 2
-	e1.Length = 20
-	e1.UseSymbols = false
+	e1 = withTestGeneration(t, e1, vault.Generation{
+		Version: 2, Length: 20, Upper: true, Lower: true, Digits: true, Symbols: false,
+	})
 	e2 := mustNewEntry(t, "E-mail", "u2")
 	if err := v.Add(e1); err != nil {
 		t.Fatalf("vault.Add: %v", err)
@@ -461,62 +455,53 @@ func TestParameterizedQueries(t *testing.T) {
 	}
 }
 
-func TestDerivePasswordDeterministicAndUsesGeneration(t *testing.T) {
+func TestEntryPasswordsAreRandomAndValidated(t *testing.T) {
 	s := initTempStore(t)
 	gen := vault.Generation{Version: 2, Length: 24, Upper: true, Lower: true, Digits: false, Symbols: false}
-	e := mustNewEntryWithGeneration(t, "Banco", "titular", gen)
-	if err := s.SaveEntry(e); err != nil {
-		t.Fatalf("SaveEntry: %v", err)
+
+	// Mesmo título/usuário/geração: senhas aleatórias distintas.
+	e1 := mustNewEntryWithGeneration(t, "Banco", "titular", gen)
+	e2 := mustNewEntryWithGeneration(t, "Banco", "titular", gen)
+	if e1.Password == e2.Password {
+		t.Fatal("entradas com os mesmos campos receberam a mesma senha")
+	}
+	for _, e := range []vault.Entry{e1, e2} {
+		if len(e.Password) != gen.Length {
+			t.Fatalf("len(senha) = %d, esperado %d", len(e.Password), gen.Length)
+		}
+		if strings.ContainsAny(e.Password, "0123456789!@#$%^&*()-_=+[]{};:,.?/") {
+			t.Fatalf("senha %q contém classe desabilitada", e.Password)
+		}
+		if !strings.ContainsAny(e.Password, "abcdefghijklmnopqrstuvwxyz") ||
+			!strings.ContainsAny(e.Password, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+			t.Fatalf("senha %q não contém as classes habilitadas", e.Password)
+		}
 	}
 
-	pw1, err := s.DerivePassword(e)
+	if err := s.SaveEntry(e1); err != nil {
+		t.Fatalf("SaveEntry e1: %v", err)
+	}
+	if err := s.SaveEntry(e2); err != nil {
+		t.Fatalf("SaveEntry e2: %v", err)
+	}
+	got1, err := s.GetEntry(e1.ID)
 	if err != nil {
-		t.Fatalf("DerivePassword 1: %v", err)
+		t.Fatalf("GetEntry e1: %v", err)
 	}
-	defer crypto.Zero(pw1)
-	pw2, err := s.DerivePassword(e)
-	if err != nil {
-		t.Fatalf("DerivePassword 2: %v", err)
-	}
-	defer crypto.Zero(pw2)
-	if !bytes.Equal(pw1, pw2) {
-		t.Fatal("DerivePassword não é determinística")
-	}
-	if len(pw1) != gen.Length {
-		t.Fatalf("len = %d, esperado %d", len(pw1), gen.Length)
-	}
-	for _, r := range string(pw1) {
-		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", r) {
-			t.Fatalf("caractere %q fora das classes habilitadas (sem dígitos/símbolos)", r)
-		}
-	}
-	if !strings.ContainsAny(string(pw1), "abcdefghijklmnopqrstuvwxyz") ||
-		!strings.ContainsAny(string(pw1), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
-		t.Fatal("senha derivada não contém as classes habilitadas")
-	}
+	assertEntryEqual(t, got1, e1)
 
-	variants := map[string]vault.Entry{
-		"versão":      func() vault.Entry { v := e; v.Version++; return v }(),
-		"título":      func() vault.Entry { v := e; v.Title = "Outro Banco"; return v }(),
-		"usuário":     func() vault.Entry { v := e; v.Username = "outro"; return v }(),
-		"dígitos":     func() vault.Entry { v := e; v.UseDigits = true; return v }(),
-		"comprimento": func() vault.Entry { v := e; v.Length = 16; return v }(),
+	// Payload no formato atual com senha incoerente é rejeitado.
+	bad := e1
+	bad.Password = "curta"
+	sealed, err := encryptEntry(s.key, bad)
+	if err != nil {
+		t.Fatalf("encryptEntry: %v", err)
 	}
-	for name, v := range variants {
-		pw, err := s.DerivePassword(v)
-		if err != nil {
-			t.Fatalf("DerivePassword variante %s: %v", name, err)
-		}
-		if bytes.Equal(pw, pw1) {
-			t.Fatalf("mudar %s deveria mudar a senha derivada", name)
-		}
-		if name == "comprimento" && len(pw) != 16 {
-			t.Fatalf("comprimento da variante = %d, esperado 16", len(pw))
-		}
-		if name == "dígitos" && !strings.ContainsAny(string(pw), "0123456789") {
-			t.Fatal("variante com dígitos habilitados deveria conter dígito")
-		}
-		crypto.Zero(pw)
+	if _, err := s.db.Exec(`UPDATE entries SET payload = ? WHERE id = ?`, sealed, e1.ID); err != nil {
+		t.Fatalf("UPDATE payload: %v", err)
+	}
+	if _, err := s.GetEntry(e1.ID); !errors.Is(err, ErrCorruptData) {
+		t.Fatalf("GetEntry com senha inválida: err = %v, esperado ErrCorruptData", err)
 	}
 }
 
@@ -552,7 +537,8 @@ func TestLegacyPayloadMigration(t *testing.T) {
 		t.Fatalf("INSERT legado: %v", err)
 	}
 
-	// Leitura de payload legado descarta a senha antiga e aplica defaults.
+	// Leitura de payload legado descarta a senha antiga, gera uma nova senha
+	// aleatória e aplica os defaults de geração.
 	got, err := s.GetEntry(legacyID)
 	if err != nil {
 		t.Fatalf("GetEntry legado: %v", err)
@@ -565,6 +551,9 @@ func TestLegacyPayloadMigration(t *testing.T) {
 		got.UseUpper != def.Upper || got.UseLower != def.Lower ||
 		got.UseDigits != def.Digits || got.UseSymbols != def.Symbols {
 		t.Fatalf("payload legado deveria adotar geração padrão: %+v", got)
+	}
+	if got.Password == "" || got.Password == legacyPass || len(got.Password) != def.Length {
+		t.Fatalf("payload legado deveria receber nova senha aleatória de %d caracteres", def.Length)
 	}
 	if !got.CreatedAt.Equal(created) || !got.UpdatedAt.Equal(updated) {
 		t.Fatalf("timestamps legados: created=%v updated=%v", got.CreatedAt, got.UpdatedAt)
@@ -589,7 +578,7 @@ func TestLegacyPayloadMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecryptWithAAD pós-migração: %v", err)
 	}
-	if bytes.Contains(plainAfter, []byte(legacyPass)) || bytes.Contains(plainAfter, []byte(`"password"`)) {
+	if bytes.Contains(plainAfter, []byte(legacyPass)) {
 		crypto.Zero(plainAfter)
 		t.Fatal("payload migrado ainda contém a senha antiga")
 	}
@@ -607,6 +596,9 @@ func TestLegacyPayloadMigration(t *testing.T) {
 		p.UseDigits != def.Digits || p.UseSymbols != def.Symbols {
 		t.Fatalf("payload migrado com geração inesperada: %+v", p)
 	}
+	if p.Password == "" || p.Password == legacyPass {
+		t.Fatal("payload migrado deveria persistir uma nova senha aleatória")
+	}
 
 	migrated, err := s.GetEntry(legacyID)
 	if err != nil {
@@ -616,16 +608,17 @@ func TestLegacyPayloadMigration(t *testing.T) {
 		migrated.Username != legacyUser || migrated.URL != legacyURL || migrated.Notes != legacyNotes {
 		t.Fatalf("entrada pós-migração divergente: %+v", migrated)
 	}
-
-	derivedBefore, err := s.DerivePassword(migrated)
-	if err != nil {
-		t.Fatalf("DerivePassword pós-migração: %v", err)
+	if migrated.Password != p.Password {
+		t.Fatal("senha persistida difere da gravada na migração")
 	}
+	passwordBefore := migrated.Password
+
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Reabrir e desbloquear com a mesma master password mantém a senha derivada.
+	// Reabrir e desbloquear com a mesma master password mantém a senha
+	// persistida (não é recalculada).
 	s2, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open reabertura: %v", err)
@@ -638,15 +631,77 @@ func TestLegacyPayloadMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetEntry reabertura: %v", err)
 	}
-	derivedAfter, err := s2.DerivePassword(reopened)
+	if reopened.Password != passwordBefore {
+		t.Fatal("senha migrada mudou após reabertura")
+	}
+}
+
+func TestLegacyFormat2MigrationGeneratesRandomPassword(t *testing.T) {
+	path := filepath.Join(t.TempDir(), VaultFileName)
+	s, err := Open(path)
 	if err != nil {
-		t.Fatalf("DerivePassword reabertura: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
-	if !bytes.Equal(derivedBefore, derivedAfter) {
-		t.Fatal("senha derivada mudou após migração/reabertura")
+	if err := s.Initialize([]byte(testMasterPassword)); err != nil {
+		t.Fatalf("Initialize: %v", err)
 	}
-	crypto.Zero(derivedBefore)
-	crypto.Zero(derivedAfter)
+
+	const id, title = "format2-id", "Entrada Formato 2"
+	format2 := []byte(`{"format":2,"username":"user2","url":"https://f2.example","notes":"n2",` +
+		`"version":4,"length":20,"use_upper":true,"use_lower":true,"use_digits":false,"use_symbols":false}`)
+	sealed, err := crypto.EncryptWithAAD(s.key, format2, entryAAD(id, title))
+	if err != nil {
+		t.Fatalf("EncryptWithAAD: %v", err)
+	}
+	created := time.Date(2024, 2, 3, 4, 5, 6, 0, time.UTC)
+	if _, err := s.db.Exec(
+		`INSERT INTO entries (id, title, payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+		id, title, sealed, created.UnixNano(), created.UnixNano(),
+	); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	s.Lock()
+	if err := s.Unlock([]byte(testMasterPassword)); err != nil {
+		t.Fatalf("Unlock (migração): %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	got, err := s.GetEntry(id)
+	if err != nil {
+		t.Fatalf("GetEntry: %v", err)
+	}
+	if got.Version != 4 || got.Length != 20 || !got.UseUpper || !got.UseLower || got.UseDigits || got.UseSymbols {
+		t.Fatalf("parâmetros do formato 2 não preservados: %+v", got)
+	}
+	if len(got.Password) != 20 {
+		t.Fatalf("len(Password) = %d, esperado 20", len(got.Password))
+	}
+	if strings.ContainsAny(got.Password, "0123456789!@#$%^&*()-_=+[]{};:,.?/") {
+		t.Fatalf("senha migrada contém classes desabilitadas: %q", got.Password)
+	}
+	if !strings.ContainsAny(got.Password, "abcdefghijklmnopqrstuvwxyz") ||
+		!strings.ContainsAny(got.Password, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+		t.Fatalf("senha migrada não contém classes habilitadas: %q", got.Password)
+	}
+
+	var payload []byte
+	if err := s.db.QueryRow(`SELECT payload FROM entries WHERE id = ?`, id).Scan(&payload); err != nil {
+		t.Fatalf("SELECT payload: %v", err)
+	}
+	plain, err := crypto.DecryptWithAAD(s.key, payload, entryAAD(id, title))
+	if err != nil {
+		t.Fatalf("DecryptWithAAD: %v", err)
+	}
+	var p entryPayload
+	if err := json.Unmarshal(plain, &p); err != nil {
+		crypto.Zero(plain)
+		t.Fatalf("payload: %v", err)
+	}
+	crypto.Zero(plain)
+	if p.Format != entryPayloadFormat || p.Password != got.Password {
+		t.Fatalf("payload não foi migrado para o formato atual com a senha: format=%d", p.Format)
+	}
 }
 
 func assertVaultEntriesByID(t *testing.T, got, want *vault.Vault) {

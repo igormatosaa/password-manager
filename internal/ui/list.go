@@ -222,13 +222,6 @@ func (m Model) updateList(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.copyEntryPassword(e)
 
-	case "R":
-		e, ok := m.selectedEntry()
-		if !ok {
-			return m, nil
-		}
-		return m.startRotation(e)
-
 	case "a":
 		return m.openForm(nil, screenList)
 
@@ -329,7 +322,7 @@ func (m Model) viewList() string {
 		"j/k mover • enter abrir • a nova • e editar • d excluir • / filtrar",
 	) + "\n")
 	b.WriteString(helpStyle.Render(
-		"c copiar • p mostrar • R rotacionar • r recarregar • q sair",
+		"c copiar • p mostrar • r recarregar • q sair",
 	))
 	return b.String()
 }

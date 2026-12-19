@@ -8,12 +8,12 @@
 //	entries(id TEXT PRIMARY KEY, title TEXT NOT NULL, payload BLOB NOT NULL,
 //	        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)
 //
-// O payload de cada entrada é JSON (username, url, notes, version, length e
-// classes de caracteres) cifrado com AES-256-GCM como nonce || ciphertext ||
-// tag. A senha não é armazenada nem no payload: é derivada sob demanda da chave
-// mestra em memória. O título fica na coluna title e entra como AAD junto com o
-// id, então adulterar id/título invalida a autenticação do payload. O arquivo
-// .db nunca contém senhas em texto plano.
+// O payload de cada entrada é JSON (username, password, url, notes, version,
+// length e classes de caracteres) cifrado com AES-256-GCM como nonce ||
+// ciphertext || tag. A senha é gerada aleatoriamente por entrada (crypto/rand)
+// e fica apenas dentro desse payload cifrado. O título fica na coluna title e
+// entra como AAD junto com o id, então adulterar id/título invalida a
+// autenticação do payload. O arquivo .db nunca contém senhas em texto plano.
 //
 // Todas as queries usam placeholders (?) e nada de valor sensível é incluído
 // em mensagens de erro.

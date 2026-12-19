@@ -9,10 +9,14 @@ import (
 	"github.com/igormatosaa/password-manager/internal/vault"
 )
 
-func entryWithDefaults(title string) vault.Entry {
-	g := vault.DefaultGeneration()
+func entryWithGeneration(title string, g vault.Generation) vault.Entry {
+	pw, err := vault.GeneratePassword(g)
+	if err != nil {
+		panic(err)
+	}
 	return vault.Entry{
 		Title:      title,
+		Password:   pw,
 		Version:    g.Version,
 		Length:     g.Length,
 		UseUpper:   g.Upper,
@@ -20,6 +24,10 @@ func entryWithDefaults(title string) vault.Entry {
 		UseDigits:  g.Digits,
 		UseSymbols: g.Symbols,
 	}
+}
+
+func entryWithDefaults(title string) vault.Entry {
+	return entryWithGeneration(title, vault.DefaultGeneration())
 }
 
 func mustNewEntry(t *testing.T, title, username string, g vault.Generation) vault.Entry {
@@ -65,6 +73,15 @@ func TestNewEntry(t *testing.T) {
 	if e.Version != 1 || e.Length != 16 || !e.UseUpper || !e.UseLower || !e.UseDigits || !e.UseSymbols {
 		t.Fatalf("parâmetros padrão de geração não aplicados: %+v", e)
 	}
+	if len(e.Password) != 16 {
+		t.Fatalf("len(Password) = %d, esperado 16", len(e.Password))
+	}
+	if !hasAnyChar(e.Password, "abcdefghijklmnopqrstuvwxyz") ||
+		!hasAnyChar(e.Password, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") ||
+		!hasAnyChar(e.Password, "0123456789") ||
+		!hasAnyChar(e.Password, "!@#$%^&*()-_=+[]{};:,.?/") {
+		t.Fatalf("senha gerada não contém todas as classes habilitadas: %q", e.Password)
+	}
 	if e.CreatedAt.IsZero() || e.UpdatedAt.IsZero() {
 		t.Fatal("timestamps não preenchidos")
 	}
@@ -86,6 +103,18 @@ func TestNewEntry(t *testing.T) {
 	if ec.Version != 7 || ec.Length != 24 || ec.UseUpper || !ec.UseLower || ec.UseDigits || !ec.UseSymbols {
 		t.Fatalf("parâmetros customizados não preservados: %+v", ec)
 	}
+	if len(ec.Password) != 24 {
+		t.Fatalf("len(Password customizada) = %d, esperado 24", len(ec.Password))
+	}
+	for _, r := range ec.Password {
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyz!@#$%^&*()-_=+[]{};:,.?/", r) {
+			t.Fatalf("senha customizada contém caractere de classe desabilitada: %q", r)
+		}
+	}
+	if !hasAnyChar(ec.Password, "abcdefghijklmnopqrstuvwxyz") ||
+		!hasAnyChar(ec.Password, "!@#$%^&*()-_=+[]{};:,.?/") {
+		t.Fatalf("senha customizada não contém as classes habilitadas: %q", ec.Password)
+	}
 
 	if _, err := vault.NewEntry("   ", "u", vault.DefaultGeneration()); !errors.Is(err, vault.ErrTitleRequired) {
 		t.Fatalf("título vazio: err = %v, esperado ErrTitleRequired", err)
@@ -104,6 +133,85 @@ func TestNewEntryIDsAreUnique(t *testing.T) {
 			t.Fatalf("ID repetido após %d entradas: %q", i, e.ID)
 		}
 		seen[e.ID] = struct{}{}
+	}
+}
+
+func hasAnyChar(s, set string) bool {
+	return strings.ContainsAny(s, set)
+}
+
+func TestNewEntryPasswordsAreRandom(t *testing.T) {
+	g := vault.DefaultGeneration()
+	seen := make(map[string]struct{}, 100)
+	for i := 0; i < 100; i++ {
+		// Mesmo título, usuário e parâmetros: cada entrada deve receber uma
+		// senha aleatória própria (nunca derivada de forma determinística).
+		e, err := vault.NewEntry("E-mail", "user@example.com", g)
+		if err != nil {
+			t.Fatalf("NewEntry %d: %v", i, err)
+		}
+		if _, dup := seen[e.Password]; dup {
+			t.Fatalf("senha repetida após %d entradas: %q", i, e.Password)
+		}
+		seen[e.Password] = struct{}{}
+	}
+}
+
+func TestRotatePassword(t *testing.T) {
+	orig := mustNewEntry(t, "E-mail", "user@example.com", vault.DefaultGeneration())
+	rot, err := vault.RotatePassword(orig)
+	if err != nil {
+		t.Fatalf("RotatePassword: %v", err)
+	}
+	if rot.Version != orig.Version+1 {
+		t.Fatalf("Version = %d, esperado %d", rot.Version, orig.Version+1)
+	}
+	if rot.Password == orig.Password {
+		t.Fatal("rotação deveria gerar uma nova senha aleatória")
+	}
+	if len(rot.Password) != orig.Length {
+		t.Fatalf("len(Password rotacionada) = %d, esperado %d", len(rot.Password), orig.Length)
+	}
+	if err := rot.Validate(); err != nil {
+		t.Fatalf("entrada rotacionada inválida: %v", err)
+	}
+	if rot.ID != orig.ID || rot.Title != orig.Title || rot.Username != orig.Username || !rot.CreatedAt.Equal(orig.CreatedAt) {
+		t.Fatalf("rotação não deve alterar identidade/campos: %+v", rot)
+	}
+	if orig.Version != 1 || orig.Password == rot.Password {
+		t.Fatal("rotação alterou a entrada original")
+	}
+
+	// Rotação também regenera a senha para os novos parâmetros informados.
+	changed := orig
+	changed.Length = 24
+	changed.UseSymbols = false
+	rot2, err := vault.RotatePassword(changed)
+	if err != nil {
+		t.Fatalf("RotatePassword com novos parâmetros: %v", err)
+	}
+	if rot2.Version != 2 || rot2.Length != 24 || rot2.UseSymbols {
+		t.Fatalf("parâmetros pós-rotação divergentes: %+v", rot2)
+	}
+	if len(rot2.Password) != 24 {
+		t.Fatalf("len(Password) = %d, esperado 24", len(rot2.Password))
+	}
+	for _, r := range rot2.Password {
+		if strings.ContainsRune("!@#$%^&*()-_=+[]{};:,.?/", r) {
+			t.Fatalf("senha contém símbolo apesar de desabilitado: %q", r)
+		}
+	}
+
+	maxed := orig
+	maxed.Version = vault.MaxPasswordVersion
+	if _, err := vault.RotatePassword(maxed); !errors.Is(err, vault.ErrMaxPasswordVersion) {
+		t.Fatalf("rotação na versão máxima: err = %v, esperado ErrMaxPasswordVersion", err)
+	}
+
+	noTitle := orig
+	noTitle.Title = "  "
+	if _, err := vault.RotatePassword(noTitle); !errors.Is(err, vault.ErrTitleRequired) {
+		t.Fatalf("rotação sem título: err = %v, esperado ErrTitleRequired", err)
 	}
 }
 
@@ -203,6 +311,37 @@ func TestEntryValidate(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("senha gerada", func(t *testing.T) {
+		base := entryWithDefaults("Ok")
+		if err := base.Validate(); err != nil {
+			t.Fatalf("senha válida rejeitada: %v", err)
+		}
+
+		missing := base
+		missing.Password = ""
+		if err := missing.Validate(); !errors.Is(err, vault.ErrPasswordRequired) {
+			t.Fatalf("senha ausente: err = %v, esperado ErrPasswordRequired", err)
+		}
+
+		short := base
+		short.Password = strings.Repeat("a", base.Length-1)
+		if err := short.Validate(); !errors.Is(err, vault.ErrInvalidPassword) {
+			t.Fatalf("senha curta: err = %v, esperado ErrInvalidPassword", err)
+		}
+
+		disabledClass := entryWithGeneration("Ok", vault.Generation{
+			Version: 1, Length: 8, Lower: true,
+		})
+		disabledClass.Password = "ABCDEFGH"
+		err := disabledClass.Validate()
+		if !errors.Is(err, vault.ErrInvalidPassword) {
+			t.Fatalf("classe desabilitada: err = %v, esperado ErrInvalidPassword", err)
+		}
+		if strings.Contains(err.Error(), disabledClass.Password) {
+			t.Fatal("erro de senha inválida vazou o valor da senha")
+		}
+	})
 }
 
 func TestAdd(t *testing.T) {
@@ -226,10 +365,10 @@ func TestAdd(t *testing.T) {
 	// Com ID e datas explícitos: preserva tudo.
 	created := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	updated := created.Add(time.Hour)
-	fixed := entryWithDefaults("Com ID")
+	fixed := entryWithGeneration("Com ID", vault.Generation{
+		Version: 3, Length: 20, Upper: true, Lower: true, Digits: true, Symbols: true,
+	})
 	fixed.ID = "id-fixo"
-	fixed.Version = 3
-	fixed.Length = 20
 	fixed.CreatedAt = created
 	fixed.UpdatedAt = updated
 	if err := v.Add(fixed); err != nil {
@@ -320,11 +459,10 @@ func TestUpdate(t *testing.T) {
 
 	before := time.Now().UTC()
 	// CreatedAt zero: Update deve preservar a data de criação original.
-	newEntry := entryWithDefaults("Título novo")
+	newEntry := entryWithGeneration("Título novo", vault.Generation{
+		Version: 2, Length: 24, Upper: true, Lower: true, Digits: true, Symbols: false,
+	})
 	newEntry.ID = "id-1"
-	newEntry.Version = 2
-	newEntry.Length = 24
-	newEntry.UseSymbols = false
 	if err := v.Update(newEntry); err != nil {
 		t.Fatalf("Update: %v", err)
 	}

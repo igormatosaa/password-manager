@@ -54,6 +54,24 @@ func mustNewEntryWithGeneration(t *testing.T, title, username string, g vault.Ge
 	return e
 }
 
+// withTestGeneration ajusta os parâmetros de geração e gera uma senha
+// coerente, mantendo o restante da entrada.
+func withTestGeneration(t *testing.T, e vault.Entry, g vault.Generation) vault.Entry {
+	t.Helper()
+	pw, err := vault.GeneratePassword(g)
+	if err != nil {
+		t.Fatalf("GeneratePassword: %v", err)
+	}
+	e.Version = g.Version
+	e.Length = g.Length
+	e.UseUpper = g.Upper
+	e.UseLower = g.Lower
+	e.UseDigits = g.Digits
+	e.UseSymbols = g.Symbols
+	e.Password = pw
+	return e
+}
+
 func allZero(b []byte) bool {
 	for _, v := range b {
 		if v != 0 {
@@ -501,9 +519,6 @@ func TestLockZerosKeyAndBlocksOperations(t *testing.T) {
 	if err := s.SaveEntry(mustNewEntry(t, "X", "u")); !errors.Is(err, ErrLocked) {
 		t.Errorf("SaveEntry: err = %v, esperado ErrLocked", err)
 	}
-	if _, err := s.DerivePassword(mustNewEntry(t, "X", "u")); !errors.Is(err, ErrLocked) {
-		t.Errorf("DerivePassword: err = %v, esperado ErrLocked", err)
-	}
 	if _, err := s.LoadVault(); !errors.Is(err, ErrLocked) {
 		t.Errorf("LoadVault: err = %v, esperado ErrLocked", err)
 	}
@@ -652,18 +667,13 @@ func TestPlaintextPasswordNeverAppearsInDatabaseFile(t *testing.T) {
 		t.Fatalf("SaveEntry: %v", err)
 	}
 
-	derived, err := s.DerivePassword(e)
-	if err != nil {
-		t.Fatalf("DerivePassword: %v", err)
-	}
-	derivedCopy := append([]byte(nil), derived...)
-	crypto.Zero(derived)
-	if len(derivedCopy) == 0 {
-		t.Fatal("senha derivada vazia")
+	passwordBytes := []byte(e.Password)
+	if len(passwordBytes) == 0 {
+		t.Fatal("senha da entrada vazia")
 	}
 
 	secrets := [][]byte{
-		derivedCopy,
+		passwordBytes,
 		[]byte("usuario-secreto-xyz"),
 		[]byte("url-secreta.example"),
 		[]byte("nota-secreta-999"),
@@ -716,13 +726,8 @@ func TestPlaintextPasswordNeverAppearsInDatabaseFile(t *testing.T) {
 		t.Fatalf("GetEntry: %v", err)
 	}
 	assertEntryEqual(t, got, e)
-	derivedAfter, err := s2.DerivePassword(got)
-	if err != nil {
-		t.Fatalf("DerivePassword após reabrir: %v", err)
-	}
-	defer crypto.Zero(derivedAfter)
-	if !bytes.Equal(derivedAfter, derivedCopy) {
-		t.Fatal("senha derivada mudou após fechar e reabrir com a mesma master password")
+	if got.Password != e.Password {
+		t.Fatal("senha persistida mudou após fechar e reabrir com a mesma master password")
 	}
 }
 

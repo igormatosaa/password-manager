@@ -36,7 +36,7 @@ Este é um projeto sensível a segurança. Nenhuma conveniência pode violar est
 
 \- **Permissões do arquivo do banco:** Ao criar o arquivo SQLite, garanta permissões restritas (`0600` em sistemas Unix) no arquivo `.db` e em seus arquivos auxiliares (`-wal`/`-shm` se WAL estiver ativo).
 
-**- Senhas derivadas (determinísticas):** As senhas das entradas não são digitadas pelo usuário nem persistidas em disco. Elas devem ser derivadas em memória sob demanda usando `HKDF-SHA256` (ou `HMAC-SHA256`) a partir da chave mestra (Argon2id) + `title`/`username`/`version`/regras de charset da entrada.
+\- **Senhas aleatórias por entrada:** As senhas são geradas com `crypto/rand` no momento da criação da entrada (nunca de forma determinística, para que entradas com os mesmos dados recebam senhas diferentes), garantindo ao menos um caractere de cada classe habilitada, e persistidas somente cifradas no payload da entrada. A senha só é substituída por rotação explícita na edição, com confirmação do usuário e incremento de versão.
 
 \## 3. Banco de Dados (SQLite)
 

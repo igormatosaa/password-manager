@@ -16,20 +16,20 @@ import (
 // Domínio separando o AAD do payload de cada entrada.
 const entryAADDomain = "pwm:entries:v1"
 
-// entryPayloadFormat identifica o payload cifrado atual, sem senha. Payloads
-// legados (format ausente, com campo password) são lidos com os padrões de
-// geração e regravados ao desbloquear o cofre.
-const entryPayloadFormat = 2
+// entryPayloadFormat identifica o payload cifrado atual, com a senha
+// aleatória da entrada. Payloads legados (formatos 0 e 2, sem senha) recebem
+// uma nova senha aleatória ao serem lidos e são regravados ao desbloquear.
+const entryPayloadFormat = 3
 
 // entryPayload é o JSON em texto plano que fica dentro do BLOB cifrado da
 // coluna entries.payload. O título fica na coluna title (entra como AAD).
-// Não existe campo de senha: a senha é derivada sob demanda a partir da chave
-// mestra em memória e destes parâmetros.
+// A senha fica apenas dentro deste payload cifrado, nunca no arquivo em claro.
 type entryPayload struct {
 	Format     int    `json:"format"`
 	Username   string `json:"username,omitempty"`
 	URL        string `json:"url,omitempty"`
 	Notes      string `json:"notes,omitempty"`
+	Password   string `json:"password"`
 	Version    int    `json:"version"`
 	Length     int    `json:"length"`
 	UseUpper   bool   `json:"use_upper"`
@@ -74,26 +74,6 @@ func (s *Store) SaveEntry(e vault.Entry) error {
 		return fmt.Errorf("gravar entrada: %w", err)
 	}
 	return nil
-}
-
-// DerivePassword calcula a senha da entrada sob demanda a partir da chave
-// mestra mantida em memória. Não lê nem grava no SQLite e não expõe segredos
-// em erros; o buffer retornado deve ser zerado pelo chamador (crypto.Zero).
-func (s *Store) DerivePassword(e vault.Entry) ([]byte, error) {
-	key, err := s.requireKey()
-	if err != nil {
-		return nil, err
-	}
-	return crypto.DerivePassword(key, crypto.PasswordParams{
-		Title:    e.Title,
-		Username: e.Username,
-		Version:  e.Version,
-		Length:   e.Length,
-		Upper:    e.UseUpper,
-		Lower:    e.UseLower,
-		Digits:   e.UseDigits,
-		Symbols:  e.UseSymbols,
-	})
 }
 
 // GetEntry lê e descriptografa a entrada com o id informado. Devolve
@@ -287,6 +267,7 @@ func encryptEntry(key []byte, e vault.Entry) ([]byte, error) {
 		Username:   e.Username,
 		URL:        e.URL,
 		Notes:      e.Notes,
+		Password:   e.Password,
 		Version:    e.Version,
 		Length:     e.Length,
 		UseUpper:   e.UseUpper,
@@ -308,8 +289,9 @@ func encryptEntry(key []byte, e vault.Entry) ([]byte, error) {
 }
 
 // decryptEntry devolve a entrada descriptografada e informa se o payload era
-// do formato legado (sem format e potencialmente com senha antiga). Payloads
-// legados adotam os padrões de geração; a senha antiga é descartada.
+// legado (formatos 0 ou 2). Payloads legados recebem uma nova senha aleatória
+// coerente com os parâmetros (padrões para formato 0; parâmetros gravados para
+// formato 2) e são sinalizados para regravação no formato atual.
 func decryptEntry(key []byte, id, title string, sealed []byte) (vault.Entry, bool, error) {
 	plain, err := crypto.DecryptWithAAD(key, sealed, entryAAD(id, title))
 	if err != nil {
@@ -324,23 +306,47 @@ func decryptEntry(key []byte, id, title string, sealed []byte) (vault.Entry, boo
 	}
 
 	legacy := false
+	needsPassword := false
 	switch p.Format {
 	case 0:
-		// Formato legado: descarta password (ignorado no unmarshal) e usa os
-		// padrões de geração para os parâmetros ausentes.
+		// Formato legado: descarta a senha antiga e usa os padrões de geração.
 		def := vault.DefaultGeneration()
 		p.Version, p.Length = def.Version, def.Length
 		p.UseUpper, p.UseLower, p.UseDigits, p.UseSymbols = def.Upper, def.Lower, def.Digits, def.Symbols
+		p.Password = ""
 		legacy = true
+		needsPassword = true
+	case 2:
+		// Formato anterior sem senha persistida: mantém os parâmetros e gera
+		// uma nova senha aleatória.
+		p.Password = ""
+		legacy = true
+		needsPassword = true
 	case entryPayloadFormat:
 	default:
 		return vault.Entry{}, false, fmt.Errorf("%w: formato de payload da entrada desconhecido", ErrCorruptData)
+	}
+
+	if needsPassword {
+		pw, err := vault.GeneratePassword(vault.Generation{
+			Version: p.Version,
+			Length:  p.Length,
+			Upper:   p.UseUpper,
+			Lower:   p.UseLower,
+			Digits:  p.UseDigits,
+			Symbols: p.UseSymbols,
+		})
+		if err != nil {
+			return vault.Entry{}, false, fmt.Errorf("%w: parâmetros de senha inválidos no payload", ErrCorruptData)
+		}
+		p.Password = pw
 	}
 
 	e := vault.Entry{
 		ID:         id,
 		Title:      title,
 		Username:   p.Username,
+		Password:   p.Password,
 		URL:        p.URL,
 		Notes:      p.Notes,
 		Version:    p.Version,
@@ -356,9 +362,10 @@ func decryptEntry(key []byte, id, title string, sealed []byte) (vault.Entry, boo
 	return e, legacy, nil
 }
 
-// migrateLegacyEntryPayloads regrava os payloads legados no formato atual para
-// eliminar do banco o BLOB antigo que guardava a senha da entrada. Deve ser
-// chamada ao desbloquear, antes de adotar a chave, com a chave recém-derivada.
+// migrateLegacyEntryPayloads regrava os payloads legados (formatos 0 e 2) no
+// formato atual, gerando e persistindo cifrada uma nova senha aleatória para
+// cada um. Deve ser chamada ao desbloquear, antes de adotar a chave, com a
+// chave recém-derivada.
 func (s *Store) migrateLegacyEntryPayloads(key []byte) error {
 	ctx := context.Background()
 	rows, err := s.db.QueryContext(ctx,

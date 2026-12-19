@@ -27,6 +27,10 @@ const (
 	boxBorderSize = 1
 	boxPadH       = 3
 	boxPadV       = 1
+	// maxInputWidth limita a largura visual dos campos de texto. Sem o teto o
+	// input ocuparia toda a área útil e ficaria colado à esquerda; com ele a
+	// linha do campo fica mais curta e é centralizada pela moldura.
+	maxInputWidth = 40
 )
 
 type screen int
@@ -75,7 +79,6 @@ const (
 	fieldURL
 	fieldNotes
 	fieldLength
-	fieldVersion
 	fieldUpper
 	fieldLower
 	fieldDigits
@@ -93,7 +96,6 @@ var formLabels = [formFieldCount]string{
 	"URL",
 	"Notas",
 	"Comprimento (1-256)",
-	"Versão (>=1)",
 	"Maiúsculas",
 	"Minúsculas",
 	"Dígitos",
@@ -101,13 +103,15 @@ var formLabels = [formFieldCount]string{
 }
 
 type formState struct {
-	returnTo  screen
-	id        string
-	createdAt time.Time
-	inputs    [formTextCount]textinput.Model
-	toggles   [4]bool
-	focus     int
-	err       string
+	returnTo      screen
+	id            string
+	createdAt     time.Time
+	orig          vault.Entry
+	inputs        [formTextCount]textinput.Model
+	toggles       [4]bool
+	focus         int
+	err           string
+	confirmRotate bool
 }
 
 // Model é o modelo raiz da TUI.
@@ -195,8 +199,7 @@ func New(vaultPath string) Model {
 		vault.MaxUsernameLen,
 		vault.MaxURLLen,
 		vault.MaxNotesLen,
-		3,  // comprimento máximo 256
-		10, // versão máxima 2147483647
+		3, // comprimento máximo 256
 	}
 	placeholders := [formTextCount]string{
 		"ex: Banco",
@@ -204,7 +207,6 @@ func New(vaultPath string) Model {
 		"https://...",
 		"notas",
 		"16",
-		"1",
 	}
 	for i := 0; i < formTextCount; i++ {
 		m.form.inputs[i] = newInput(placeholders[i], limits[i], false)
@@ -270,21 +272,62 @@ func (m Model) boxLayout() (outerW, outerH, innerW, innerH int) {
 	return outerW, outerH, innerW, innerH
 }
 
-// InputWidth é a largura útil dos campos de texto dentro da caixa. Reserva o
-// prefixo visual dos inputs ("  " + prompt) para que a linha caiba no conteúdo.
+// inputWidth é a largura útil dos campos de texto dentro da caixa. O
+// textinput ocupa um pouco mais que Width() (cursor/padding) e a linha ainda
+// reserva o prompt ("> ") e um respiro simétrico à direita; por isso a área
+// útil desconta 5 colunas. maxInputWidth mantém o campo curto e centralizado.
 func (m Model) inputWidth() int {
 	_, _, innerW, _ := m.boxLayout()
 	w := innerW - 5
+	if w > maxInputWidth {
+		w = maxInputWidth
+	}
 	if w < 1 {
 		w = 1
 	}
 	return w
 }
 
-// filterInputWidth reserva também o rótulo "Filtro: " exibido na mesma linha.
+// fieldBlockWidth é a largura do bloco que agrupa rótulos e campos. Todas as
+// linhas do bloco recebem essa mesma largura; assim a moldura centraliza o
+// conjunto (rótulos alinhados sobre os campos) em vez de centralizar cada
+// linha isoladamente.
+func (m Model) fieldBlockWidth() int {
+	w := m.inputWidth() + 5 // "> " + campo (Width+1) + respiro à direita
+	if w < toggleRowWidth {
+		w = toggleRowWidth
+	}
+	if _, _, innerW, _ := m.boxLayout(); w > innerW {
+		w = innerW
+	}
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+// padLine completa uma linha até width, alinhando o conteúdo conforme align.
+// É o que permite montar um bloco de largura fixa que a moldura centraliza
+// como um todo.
+func padLine(line string, width int, align lipgloss.Position) string {
+	if width <= 0 || lipgloss.Width(line) >= width {
+		return line
+	}
+	return lipgloss.NewStyle().
+		Width(width).
+		MaxWidth(width).
+		Align(align, lipgloss.Top).
+		Render(line)
+}
+
+// filterInputWidth reserva também o rótulo "Filtro: " exibido na mesma linha
+// e aplica o mesmo teto de largura para centralizar o campo.
 func (m Model) filterInputWidth() int {
 	_, _, innerW, _ := m.boxLayout()
 	w := innerW - 11
+	if w > maxInputWidth {
+		w = maxInputWidth
+	}
 	if w < 1 {
 		w = 1
 	}
@@ -531,11 +574,30 @@ func (m Model) handleEntryRotated(msg entryRotatedMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.err != nil {
-		m.setStatus(friendlyError(msg.err), statusError)
+		if m.screen == screenForm {
+			m.form.confirmRotate = false
+			m.form.err = friendlyError(msg.err)
+		} else {
+			m.setStatus(friendlyError(msg.err), statusError)
+		}
 		return m, nil
 	}
 
 	m.entries = upsertEntry(m.entries, msg.entry)
+	if m.screen == screenForm {
+		from := m.form.returnTo
+		fromDetail := from == screenDetail && m.detail.entry.ID == msg.entry.ID
+		m.clearForm()
+		m.setStatus(fmt.Sprintf("senha rotacionada — versão %d", msg.entry.Version), statusSuccess)
+		if fromDetail {
+			m.detail.entry = msg.entry
+			m.screen = screenDetail
+			return m, nil
+		}
+		m.screen = screenList
+		m.selectEntry(msg.entry.ID)
+		return m, nil
+	}
 	if m.screen == screenDetail && m.detail.entry.ID == msg.entry.ID {
 		m.detail.entry = msg.entry
 	}
@@ -587,7 +649,8 @@ func (m Model) quit() (tea.Model, tea.Cmd) {
 	m.quitting = true
 	m.busy = false
 
-	// Limpa valores sensíveis ainda digitados nos campos.
+	// Limpa valores sensíveis ainda digitados nos campos e referências a
+	// entradas descriptografadas (senhas incluídas) mantidas em memória.
 	m.login.password.SetValue("")
 	m.login.confirm.SetValue("")
 	m.login.password.Blur()
@@ -595,10 +658,10 @@ func (m Model) quit() (tea.Model, tea.Cmd) {
 	m.list.filterInput.SetValue("")
 	m.list.filterInput.Blur()
 	m.clearFormInputs()
-
-	m.list.filterInput.SetValue("")
-	m.list.filterInput.Blur()
-	m.clearFormInputs()
+	m.entries = nil
+	m.detail = detailState{}
+	m.deleting = false
+	m.deleteTarget = vault.Entry{}
 
 	pendingClipboard := m.clipExpected
 	m.clipExpected = nil
